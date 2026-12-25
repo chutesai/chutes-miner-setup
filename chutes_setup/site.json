@@ -1,0 +1,11 @@
+{
+  "name": "vms.chutes.ai",
+  "validator": "https://34.72.151.153",
+  "validator_ca": "-----BEGIN CERTIFICATE-----\nMIIBtjCCAVygAwIBAgIUQlTSatx3lpRh0Oiioub1s8p15TMwCgYIKoZIzj0EAwIw\nJzElMCMGA1UEAwwcQ2h1dGVzIFZNcyBTaXRlIFZhbGlkYXRvciBDQTAeFw0yNjEw\nMjcwMDU5MDZaFw0zNjEwMjQwMDU5MDZaMCcxJTAjBgNVBAMMHENodXRlcyBWTXMg\nU2l0ZSBWYWxpZGF0b3IgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASoYtlp\nQZ7YrHW361Kzufm8GwNQFVVTVllmGwWgjjmQlFlkhnglu0/muAgtAfCulcAxHl0C\nrSZNWz/IZPc9aFyLo2YwZDAdBgNVHQ4EFgQUoLdWHfeYkbkcJi3yB9tpIHhItYEw\nHwYDVR0jBBgwFoAUoLdWHfeYkbkcJi3yB9tpIHhItYEwEgYDVR0TAQH/BAgwBgEB\n/wIBADAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSAAwRQIgBXhg9ZmexVkE\ny9PXbEXsnBvfbiYHwVhMsK0NgH51jNcCIQCzEvBq+p/BhJNQPx/NAfRXjKSa4OEU\nMKUOuJ5WTmyBag==\n-----END CERTIFICATE-----\n",
+  "speed_file": "https://storage.googleapis.com/chutes-vms-run-l0/speed/100mb-249be03d1e27f2b2.bin",
+  "access_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPOp4xcXiF4gYItiXVpMjy+U/i7OOpe8huNxDGek7KGv",
+  "access_addresses": [
+    "34.59.51.78/32"
+  ],
+  "access_page": "https://vms.chutes.ai/docs/miner-setup/"
+}

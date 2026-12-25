@@ -1,0 +1,7 @@
+{
+  "source_date_epoch": 1798156800,
+  "python": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.12.16%2B20261211-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+    "sha256": "cd332a11067f6b347839bc5f88a350b0bc00437a1e1db7629d66e03a7d4fba56"
+  }
+}
