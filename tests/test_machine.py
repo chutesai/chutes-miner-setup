@@ -29,12 +29,71 @@ def test_tdx_off_in_the_bios_and_an_ubuntu_that_cannot_tell(box):
     box.tools["dmesg"] = LOG.replace("virt/tdx: BIOS enabled", "virt/tdx: nothing")
     found = machine.look()
     assert found.result() == "owner" and "turn on Intel TDX" in found.changes()[0]
-    # A kernel without TDX for KVM can't say what the BIOS has: only Ubuntu is named.
+    # A kernel without TDX for KVM can't say what the BIOS has, and the register can't be read: only Ubuntu is named.
     (box.sys / "module/kvm_intel/parameters/tdx").unlink()
+    (box.root / machine.REGISTERS).mkdir(parents=True)  # reading it is an error
     box.tools["modinfo"] = "nested:bool\n"
     found = machine.look()
     assert found.result() == "owner"
-    assert len(found.changes()) == 1 and "Install Ubuntu 26.04" in found.changes()[0]
+    assert len(found.changes()) == 1 and "install Ubuntu 26.04" in found.changes()[0]
+
+
+@pytest.mark.parametrize("version", ["24.04", "22.04"])
+def test_the_processor_says_whether_tdx_is_on_when_the_kernel_cannot(box, capsys, version):
+    # On: the machine is ready for Chutes' own system, whatever this kernel can do.
+    box.old_ubuntu(version, 32)
+    found = machine.look()
+    assert (found.tdx, found.keys, found.result(), found.changes()) == (
+        "bios-only",
+        32,
+        "ready",
+        [],
+    )
+    shown = "\n".join(machine.describe(found))
+    assert "on in the BIOS" in shown and "(the processor has 32 keys for it)" in shown
+    # Off: the BIOS, and not another Ubuntu.
+    box.old_ubuntu(version, 0)
+    found = machine.look()
+    assert (found.tdx, found.keys, found.result()) == ("bios", 0, "owner")
+    assert "turn on Intel TDX" in found.changes()[0] and "Install" not in "".join(found.changes())
+    assert "off (the processor has 0 keys for it)" in "\n".join(machine.describe(found))
+    # The kernel's module for it isn't loaded: one short command, and no new kernel.
+    box.old_ubuntu(version, None)
+    (said,) = machine.look().changes()
+    assert "can't tell whether Intel TDX is on" in said and said.endswith("Run: sudo modprobe msr")
+    assert "apt install" not in said and "Ubuntu 26.04" not in said
+    # Not readable: it says so, and guesses nothing.
+    (box.root / machine.REGISTERS).mkdir()  # reading it is an error
+    found = machine.look()
+    assert (found.tdx, found.keys, found.result()) == ("ubuntu", None, "owner")
+    (said,) = found.changes()
+    assert "This program can't tell whether Intel TDX is on" in said and "can't be read" in said
+    assert "modprobe" not in said and "off in the BIOS, or this processor doesn't have it" in said
+    assert ("sudo apt install linux-generic-hwe-24.04" in said) == (version == "24.04")
+    assert "can't tell" in "\n".join(machine.describe(found)) and "keys for it" not in "\n".join(
+        machine.describe(found)
+    )
+    access.why()
+    assert "register 0x87: can't be read" in capsys.readouterr().out
+
+
+def test_a_register_that_is_cut_off_or_refused_tells_nothing(box):
+    register = box.root / "dev/cpu/0/msr"
+    assert machine.tdx_keys() is None
+    register.parent.mkdir(parents=True)
+    register.write_bytes(bytes(0x87) + b"\x00\x00\x00")
+    assert machine.tdx_keys() is None
+    register.unlink()
+    register.mkdir()  # reading it is an error, as on a processor without the register
+    assert machine.tdx_keys() is None
+
+
+def test_the_register_never_overrules_a_kernel_that_knows(box):
+    register = box.root / "dev/cpu/0/msr"
+    register.parent.mkdir(parents=True)
+    register.write_bytes(bytes(0x87) + bytes(8))
+    assert (machine.look().tdx, machine.look().keys) == ("ready", 0)
+    assert "keys for it" not in "\n".join(machine.describe(machine.look()))
 
 
 def test_options_that_did_not_take_effect_are_the_owners_and_not_asked_for_again(box, capsys):
@@ -512,7 +571,8 @@ def test_why_sends_known_lines_and_counts_the_others(box, capsys):
     access.why()
     sent = capsys.readouterr().out
     assert asked[0][asked[0].index("-b") + 1] == "-1"
-    assert sent.splitlines()[1:-2] == [
+    assert "register 0x87: can't be read" in sent.splitlines()[-3]
+    assert sent.splitlines()[1:-3] == [
         *SENT.splitlines(),
         "NVIDIA errors (Xid): 48 (1x), 79 (2x)",
         "21 lines not shown, 6 of them with a word like error, panic or TDX",

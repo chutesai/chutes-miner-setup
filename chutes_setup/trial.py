@@ -37,7 +37,10 @@ AGREEMENT = access.AGREEMENT
 WORK = access.TEST_WORK
 DAYS = 7
 TEST_HOURS = 20
+# How often Chutes' system may start again during one test, after its first start.
+MORE_STARTS = 3
 GPUS = 8
+UBUNTUS = (" 22.04", " 24.04", " 26.04")
 # A test that starts later than this before the end of the yes would outlive it.
 LAST_START = timedelta(hours=TEST_HOURS + 1)
 # What a signature is for: one made for a login or for anything else is no signature here.
@@ -244,8 +247,11 @@ def words(
         "  - These disks are erased:",
         *(f"      {line}" for line in named),
         "    Everything on them will be erased when the test starts, also what is added until then.",
-        "  - The machine restarts into Chutes' system. Until the end of the test your Ubuntu is off: you can't log",
-        "    in, and none of your programs run.",
+        f"  - The machine restarts into Chutes' system, during the test up to {MORE_STARTS} more times, and at the end back",
+        "    into your Ubuntu. Until then your Ubuntu is off: you can't log in, and none of your programs run.",
+        "  - If the machine's board has a watchdog, Chutes can use it for these starts: it resets the machine when",
+        "    Chutes' system hangs while it starts, but not in every case. Chutes switches it off again, at the latest",
+        "    when your Ubuntu is back.",
         "  - The GPUs' protection mode is changed.",
         *way,
         "  - If the machine doesn't start again by itself, somebody has to switch it off and on by hand. Then it",
@@ -397,11 +403,12 @@ def one_disk_starts() -> bool:
 
 
 def not_here(found: machine.Machine, way: str) -> str | None:
-    """Why Chutes can't test this machine now, or None. A test has only ever run on what passes here."""
+    """Why Chutes can't test this machine now, or None. A test has only ever run on what passes here,
+    on Ubuntu 22.04 and 24.04 only in virtual machines."""
     if found.result() not in {"ready", "kernel-options"} or not found.known():
         return "see 3"
-    if not found.ubuntu.endswith(" 26.04"):
-        return "it needs Ubuntu 26.04"
+    if not found.ubuntu.endswith(UBUNTUS):
+        return "it needs Ubuntu 22.04, 24.04 or 26.04"
     if len(found.gpu_ids) != GPUS or len(set(found.gpu_ids)) != 1:
         return f"it needs {GPUS} GPUs of one type"
     if way not in WAYS | {"wireguard"}:

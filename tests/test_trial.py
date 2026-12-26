@@ -64,8 +64,17 @@ def ask(box, site, monkeypatch, capsys):
         (lambda box: setattr(box, "under", "dm-0 crypt\nsda disk\n"), "one single disk"),
         (lambda box: box.tools.update(findmnt=None), "one single disk"),
         (
-            lambda box: box.put(box.root / "etc/os-release", 'NAME="Ubuntu"\nVERSION_ID="24.04"\n'),
-            "it needs Ubuntu 26.04",
+            lambda box: box.old_ubuntu("25.10", 32),
+            "it needs Ubuntu 22.04, 24.04 or 26.04",
+        ),
+        (
+            # Nobody can tell whether TDX is on: that comes first.
+            lambda box: box.old_ubuntu("24.04", None),
+            "No test is possible yet: see 3.",
+        ),
+        (
+            lambda box: box.old_ubuntu("24.04", 0),
+            "No test is possible yet: see 3.",
         ),
         (
             lambda box: box.put(box.sys / "bus/pci/devices/0000:18:00.0/device", "0x2335\n"),
@@ -91,6 +100,19 @@ def test_no_offer_where_a_test_never_ran(box, ask, change, why):
     assert "No test is possible yet: " in screen and why in screen
     assert not any(question.startswith("Which disks") for question in asked)
     assert access.is_on() and trial.read() is None  # looking is still possible
+
+
+@pytest.mark.parametrize("version", ["22.04", "24.04"])
+def test_a_test_on_an_older_ubuntu_as_it_is(box, ask, version):
+    box.old_ubuntu(version, 32)
+    screen, asked = ask(all="yes")
+    assert not any(
+        question.startswith("May Chutes turn on") for question in asked
+    )  # no restart for it
+    assert "\nresult: ready\ntdx: bios-only, keys 32\n" in screen and "\ntest: yes\n" in screen
+    # A newer kernel only as advice, and only where there is one with Intel TDX.
+    assert ("sudo apt install linux-generic-hwe-24.04" in screen) == (version == "24.04")
+    assert trial.read() is not None and access.read_state()["may_restart"] is False
 
 
 def test_only_nvme_drives_are_offered(box, ask):
@@ -172,7 +194,10 @@ def test_a_yes_to_a_test(box, ask, capsys):
         "You start your virtual machines and containers again.",
         "Chutes starts the containers again that it stopped.",
         "You can also end the test early that",
-        "Until the end of the test your Ubuntu is off: you can't log",
+        "during the test up to 3 more times, and at the end back",
+        "Until then your Ubuntu is off: you can't log in, and none of your programs run.",
+        "If the machine's board has a watchdog, Chutes can use it for these starts: it resets the machine when",
+        "Chutes' system hangs while it starts, but not in every case. Chutes switches it off again, at the latest",
         "somebody has to switch it off and on by hand",
         "The machine starts your Ubuntu again.",
         "If Chutes turned on Intel TDX in Ubuntu, it stays on.",

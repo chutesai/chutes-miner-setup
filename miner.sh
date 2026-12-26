@@ -15,8 +15,8 @@
 set -eu
 umask 022
 
-VERSION=0.2.0
-SHA256=d667035dc695ef59e49c78e71e7adb3a7b5c71b4d0c0c71f50c0a7d5fb646506
+VERSION=0.2.1
+SHA256=153d908e768b89831cb27c8749d9b238e9ba8cf3c8436de2e22eaff5417c652f
 RELEASES=https://github.com/chutesai/chutes-miner-setup/releases/download
 DIR=/opt/chutes-setup
 LINK=/usr/local/bin/chutes-setup

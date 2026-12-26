@@ -139,6 +139,24 @@ class Box:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
+    def old_ubuntu(self, version: str, keys: int | None) -> None:
+        """A kernel that doesn't know Intel TDX. `keys`: what the processor's register says, None when it can't be read."""
+        self.put(
+            self.root / "etc/os-release", f'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="{version}"\n'
+        )
+        (self.sys / "module/kvm_intel/parameters/tdx").unlink(missing_ok=True)
+        self.tools["modinfo"] = "nested:bool\n"
+        self.tools["dmesg"] = LOG.replace(
+            "virt/tdx: BIOS enabled: private KeyID range [32, 64)", "nothing"
+        )
+        register = self.root / "dev/cpu/0/msr"
+        register.unlink(missing_ok=True)
+        if keys is not None:
+            register.parent.mkdir(parents=True, exist_ok=True)
+            register.write_bytes(
+                bytes(0x87) + (keys << 32 | 31).to_bytes(8, "little") + b"\xff" * 8
+            )
+
     def tdx_off(self) -> None:
         """On in the BIOS, off in Ubuntu's start options."""
         self.put(self.sys / "module/kvm_intel/parameters/tdx", "N\n")

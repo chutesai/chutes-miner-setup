@@ -279,6 +279,15 @@ def setup() -> None:
             print("  (After a new Ubuntu, paste the install line again.)")
     elif found.known() and not found.amd:
         print("  Yes. Chutes prepares this type of machine together with you.")
+    kernel = (
+        machine.NEWER_KERNELS.get(found.ubuntu.split()[-1]) if found.tdx == "bios-only" else None
+    )
+    if kernel:
+        print(
+            "  You don't have to change your Ubuntu for that. If you want to use Intel TDX in it yourself, it needs"
+        )
+        print(f"  a newer kernel and a restart: sudo apt install {kernel}")
+        print("  After that, start this again: sudo chutes-setup")
     if not found.known():
         print(
             "  This version doesn't know this type of GPU. Chutes looks at your machine first, and then"

@@ -58,7 +58,10 @@ END_SECONDS = 300
 STEPS = {
     "survey": ("read the hardware, the firmware settings and which disks are in use", False),
     "check": ("check whether the machine is ready for Chutes", False),
-    "why": ("read what the kernel said about errors and TDX before the last restart", False),
+    "why": (
+        "read what the kernel said about errors and TDX before the last restart, and the processor's register for TDX",
+        False,
+    ),
     "kernel-options": ("turn on Intel TDX in Ubuntu's start options and restart once", True),
     "agreement": ("read what you agreed to, with serial numbers and network settings", False),
     "test": ("run the test you agreed to", False),
@@ -484,6 +487,11 @@ def why() -> None:
     print("The kernel's lines before the last restart that this program knows:")
     log = system.output("journalctl", "-k", "-b", "-1", "-o", "cat", "--no-pager")
     print("\n".join(kernel.news(log or "")))
+    keys = machine.tdx_keys()
+    said = (
+        "can't be read" if keys is None else f"{keys} (0 means that Intel TDX is off in the BIOS)"
+    )
+    print(f"The processor's keys for Intel TDX, register 0x87: {said}")
     crashes = [path for path in at(Path("var/lib/systemd/pstore")).glob("*")]
     print(f"Crash records: {len(crashes)}")
     print(f"Start options now: {' '.join(survey.kernel_options()) or 'none of interest'}")

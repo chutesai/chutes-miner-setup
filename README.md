@@ -6,8 +6,9 @@ Prepares a GPU machine for [vms.chutes.ai](https://vms.chutes.ai). Run this on t
 curl -fsSL https://vms.chutes.ai/miner.sh | sh
 ```
 
-It needs Ubuntu 22.04, 24.04 or 26.04 on x86-64, an SSH server, and root or sudo. Intel TDX itself needs Ubuntu 26.04;
-on an older one the program says so.
+It needs Ubuntu 22.04, 24.04 or 26.04 on x86-64, an SSH server, and root or sudo. Whether Intel TDX is on in the BIOS, the
+program reads from the processor itself (register `0x87`, only reading), so an older kernel doesn't matter for that. When the
+register can't be read, the program says that it can't tell.
 
 ## What happens
 
@@ -42,7 +43,7 @@ on an older one the program says so.
 |---|---|---|
 | `survey` | Reads the hardware, the firmware settings and which disks are in use | the access |
 | `check` | Says whether the machine is ready | the access |
-| `why` | Reads what the kernel said about errors and TDX before the last restart. It sends only the kinds of lines listed in `chutes_setup/kernel.py`, and the number of all others | the access |
+| `why` | Reads what the kernel said about errors and TDX before the last restart, and the processor's register for TDX. It sends only the kinds of lines listed in `chutes_setup/kernel.py`, and the number of all others | the access |
 | `kernel-options` | Adds `intel_iommu=on kvm_intel.tdx=1 nohibernate` to Ubuntu's start options (`/etc/default/grub.d/90-chutes.cfg`) and restarts the machine | your yes to a restart |
 
 One yes is good for one restart: another one needs a new yes. If you run `stop` while `kernel-options` works, it takes the
@@ -53,7 +54,7 @@ refuses every other word. The access is a system account, `chutes-assist`, whose
 
 ## The test
 
-Chutes can test a machine with Intel TDX, Ubuntu 26.04, eight GPUs of one type and an NVMe data disk that Ubuntu doesn't use. If
+Chutes can test a machine with Intel TDX, Ubuntu 22.04, 24.04 or 26.04, eight GPUs of one type and an NVMe data disk that Ubuntu doesn't use. If
 yours is different, `chutes-setup` says why there is no test yet, and Chutes can still look at it.
 
 Only after your yes to a test, there are two more steps:
@@ -73,6 +74,10 @@ at most 20 hours, and your Ubuntu again at the end. What the machine itself make
   good for one test.
 - A copy of every package stays in `/var/log/chutes-assist`, so that you can read what ran.
 - `sudo chutes-setup stop` takes the yes back at any time before the test starts.
+
+The machine restarts into Chutes' system, during the test up to three more times, and at the end back into your Ubuntu. If its
+board has a watchdog, Chutes can use it for these starts: it resets the machine when Chutes' system hangs while it starts, but not
+in every case. Chutes switches it off again, at the latest when your Ubuntu is back.
 
 **The way to the internet.** Chutes' system can use the machine's network cards, or a WireGuard tunnel that is set up in Ubuntu
 (wg-quick, netplan or systemd-networkd). With a tunnel, a copy of its keys goes from your Ubuntu into Chutes' system on the same

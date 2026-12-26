@@ -39,6 +39,11 @@ SYSTEM_FOLDERS = {
 SPANNING = {"btrfs", "linux_raid_member", "zfs_member", "bcache"}
 MIN_DATA_DISK_BYTES = 100 * 1024**3
 SECURE_BOOT = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+TDX_KEYS_REGISTER = 0x87
+# Only there when the kernel's module `msr` is loaded. Ubuntu does that at its start when fwupd is installed.
+REGISTERS = "dev/cpu/0/msr"
+# Kernels with Intel TDX for an older Ubuntu, by its version.
+NEWER_KERNELS = {"24.04": "linux-generic-hwe-24.04"}
 # Processors with 57-bit virtual addresses have 52-bit physical ones.
 FULL_ADDRESS_BITS = 52
 
@@ -224,17 +229,35 @@ def proposed(found: list[Disk]) -> list[Disk]:
 # ---------------------------------------------------------------- settings
 
 
-def tdx_state(log: str) -> str:
+def tdx_keys() -> int | None:
+    """How many encryption keys the BIOS has set aside for Intel TDX: none when it is off there. The processor says so itself, in
+    the upper half of its register IA32_MKTME_KEYID_PARTITIONING, whatever the kernel knows. None: it can't be read, so nobody can
+    tell. It only reads."""
+    try:
+        descriptor = os.open(system.ROOT / REGISTERS, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        value = os.pread(descriptor, 8, TDX_KEYS_REGISTER)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    return int.from_bytes(value, "little") >> 32 if len(value) == 8 else None
+
+
+def tdx_state(log: str, keys: int | None = None) -> str:
     """ready, options (only Ubuntu's start options are missing), set (they are in the start menu, but
-    the machine started without them), still-off (it runs with them), bios (off there), or ubuntu
-    (this kernel can't use TDX, and doesn't show whether the BIOS has it on)."""
+    the machine started without them), still-off (it runs with them), bios (off there), bios-only (on
+    there, and this kernel can't use it), or ubuntu (this kernel can't use TDX, and nobody can tell
+    whether the BIOS has it on)."""
     switch = system.SYS / "module" / "kvm_intel" / "parameters" / "tdx"
     groups = system.SYS / "kernel" / "iommu_groups"
     if system.read(switch) in {"Y", "1"} and groups.is_dir() and any(groups.iterdir()):
         return "ready"
     parameters = system.output("modinfo", "-F", "parm", "kvm_intel") or ""
     if not switch.exists() and "tdx:" not in parameters:
-        return "ubuntu"
+        return "ubuntu" if keys is None else "bios-only" if keys else "bios"
     if "tdx_host_platform" not in cpu_field("flags").split() and (
         "virt/tdx: BIOS enabled" not in log
     ):
@@ -308,6 +331,9 @@ class Machine:
     root: list[str]
     # Why Chutes can't use this machine at all.
     refusal: str | None = None
+    # See tdx_keys, and whether the processor's registers can be asked at all.
+    keys: int | None = None
+    registers: bool = True
 
     @property
     def amd(self) -> bool:
@@ -342,9 +368,23 @@ class Machine:
         """What has to change before Chutes can use the machine, as short sentences."""
         found = []
         if self.tdx == "ubuntu":
+            kernel = NEWER_KERNELS.get(self.ubuntu.split()[-1])
             found.append(
-                f"Install Ubuntu 26.04. This one ({self.ubuntu}, kernel {self.kernel}) can't use "
-                "Intel TDX."
+                f"This program can't tell whether Intel TDX is on: this Ubuntu ({self.ubuntu}, kernel "
+                f"{self.kernel}) doesn't know it, and "
+                + (
+                    "the kernel's module that reads the processor's registers isn't loaded. "
+                    "Run: sudo modprobe msr"
+                    if not self.registers
+                    else "the processor's register for it can't be read. Perhaps it is off in the BIOS, or this "
+                    "processor doesn't have it: please look there first. To see it in Ubuntu, "
+                    + (
+                        f"run: sudo apt install {kernel}, and restart. Or install"
+                        if kernel
+                        else "install"
+                    )
+                    + " Ubuntu 26.04."
+                )
             )
         if self.tdx == "amd-off":
             found.append(
@@ -377,7 +417,7 @@ def bios_changes(tdx: str, log: str) -> list[str]:
     if tdx == "bios":
         found.append("turn on Intel TDX (with TME, TME-MT, the SEAM loader and SGX) and VT-d")
     elif (
-        tdx in {"options", "set", "still-off"}
+        tdx in {"options", "set", "still-off", "bios-only"}
         and not (system.SYS / "firmware/acpi/tables/DMAR").exists()
     ):
         found.append("turn on VT-d")
@@ -448,7 +488,8 @@ def refusal(vendor: str) -> str | None:
 def look() -> Machine:
     log = system.kernel_log()
     vendor = cpu_field("vendor_id")
-    tdx = tdx_state(log) if vendor == "GenuineIntel" else "none"
+    keys = tdx_keys() if vendor == "GenuineIntel" else None
+    tdx = tdx_state(log, keys) if vendor == "GenuineIntel" else "none"
     if vendor == "AuthenticAMD":
         tdx = amd_state()
     memory = re.search(r"^MemTotal:\s+(\d+) kB", system.read(system.PROC / "meminfo"), re.MULTILINE)
@@ -470,7 +511,16 @@ def look() -> Machine:
         running=running(),
         root=under_ubuntu(lsblk()),
         refusal=refusal(vendor),
+        keys=keys,
+        registers=(system.ROOT / REGISTERS).exists(),
     )
+
+
+def in_brackets(machine: Machine) -> str:
+    """What the processor's register showed, when the answer comes from there."""
+    if machine.amd or machine.tdx not in {"bios", "bios-only"} or machine.keys is None:
+        return ""
+    return f" (the processor has {machine.keys} keys for it)"
 
 
 def describe(machine: Machine, folders: bool = True) -> list[str]:
@@ -481,7 +531,8 @@ def describe(machine: Machine, folders: bool = True) -> list[str]:
         "set": "on in the BIOS, off in Ubuntu until it starts with the new options",
         "still-off": "on in the BIOS and in Ubuntu's start options, but off",
         "bios": "off",
-        "ubuntu": "can't be seen from this Ubuntu",
+        "bios-only": "on in the BIOS. This Ubuntu can't use it, and Chutes' own system can",
+        "ubuntu": "can't tell",
         "none": "not on this processor",
         "amd-ready": "ready",
         "amd-off": "off, or can't be seen from this Ubuntu",
@@ -491,7 +542,7 @@ def describe(machine: Machine, folders: bool = True) -> list[str]:
         f"Processors  {machine.processors} x {machine.processor}, {machine.threads} threads",
         f"Memory      {machine.memory_gib} GiB",
         f"System      {machine.ubuntu}, kernel {machine.kernel}",
-        f"{'SEV-SNP' if machine.amd else 'Intel TDX':<11} {states[machine.tdx]}",
+        f"{'SEV-SNP' if machine.amd else 'Intel TDX':<11} {states[machine.tdx]}{in_brackets(machine)}",
         "Console     "
         + ("the server has a management controller (BMC)" if machine.bmc else "no BMC found"),
         f"Running     {', '.join(machine.running) or 'nothing else found'}",

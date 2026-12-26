@@ -103,7 +103,9 @@ def report(
         f"system: {plain(found.ubuntu)}, kernel {plain(found.kernel)}",
         f"ubuntu is on: {plain(' on '.join(found.root)) or 'unknown'}",
         f"result: {found.result()}",
-        f"amd sev-snp: {found.tdx.removeprefix('amd-')}" if found.amd else f"tdx: {found.tdx}",
+        f"amd sev-snp: {found.tdx.removeprefix('amd-')}"
+        if found.amd
+        else f"tdx: {found.tdx}, keys {'unknown' if found.keys is None else found.keys}",
         f"bmc: {'yes' if found.bmc else 'no'}",
         f"running: {', '.join(found.running) or 'nothing'}",
         f"disks: {disk_list(found.disks)}",
