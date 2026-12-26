@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+from pathlib import Path
 
 import pytest
 from chutes_setup import VERSION
@@ -88,7 +89,10 @@ def test_install_again_and_uninstall(install):
     assert subprocess.run([link, "x"], capture_output=True, text=True).stdout == "started x\n"
     assert "already installed" in install().stdout
     assert [path.name for path in (install.home / "opt").iterdir()] == [NAME]
-    assert install("--uninstall").returncode == 0
+    removed = install("--uninstall")
+    assert removed.returncode == 0 and "chutes-setup is removed." in removed.stdout
+    # Nothing about records when there are none.
+    assert ("/var/log/chutes-assist" in removed.stdout) == Path("/var/log/chutes-assist").is_dir()
     assert not link.exists() and not (install.home / "opt").exists()
 
 

@@ -3,8 +3,9 @@
 One local account, `chutes-assist`, that a single SSH key can use, from Chutes' own addresses only,
 until a fixed time. It has no shell and no password: the key runs `chutes-setup session`, which knows
 the steps in STEPS and nothing else. A step that restarts the machine needs the owner's yes from the
-setup, and one yes is good for one restart. Every step is written down in /var/log/chutes-assist with
-all it sent, where the account can't change it.
+setup, and one yes is good for one restart. The two steps for a test are there only after the owner
+agreed to one: see trial.py. Every step is written down in /var/log/chutes-assist with all it sent,
+where the account can't change it.
 
 It ends in three ways: `chutes-setup stop`, the end time in the key line itself, and a systemd timer
 that removes the account. The removal is a plain shell script, so it works without this program. A
@@ -14,6 +15,8 @@ step that is changing something then takes its change back first.
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -24,7 +27,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Callable, Iterator
 
 from chutes_setup import kernel, machine, survey, system
 from chutes_setup.system import SetupError
@@ -33,11 +36,17 @@ ACCOUNT = "chutes-assist"
 HOME = Path("var/lib/chutes-assist")
 STATE = Path("etc/chutes-assist.json")
 LOGS = Path("var/log/chutes-assist")
+# The owner's yes to a test, and where a package for it is opened: see trial.py.
+AGREEMENT = Path("etc/chutes-test.json")
+TEST_WORK = Path("var/lib/chutes-test")
 SUDOERS = Path("etc/sudoers.d/chutes-assist")
 END_SCRIPT = Path("usr/local/sbin/chutes-assist-end")
 EXPIRY = "chutes-assist-expiry"
 STEP_UNIT = "chutes-assist-step"
+LOCK = Path("run/chutes-assist.lock")
 UNITS = Path("etc/systemd/system")
+# systemd's note of when the timer last ran.
+STAMP = Path(f"var/lib/systemd/timers/stamp-{EXPIRY}.timer")
 START_OPTIONS = machine.START_OPTIONS
 GRUB_MENU = Path("boot/grub/grub.cfg")
 HOURS = 72
@@ -51,7 +60,10 @@ STEPS = {
     "check": ("check whether the machine is ready for Chutes", False),
     "why": ("read what the kernel said about errors and TDX before the last restart", False),
     "kernel-options": ("turn on Intel TDX in Ubuntu's start options and restart once", True),
+    "agreement": ("read what you agreed to, with serial numbers and network settings", False),
+    "test": ("run the test you agreed to", False),
 }
+TEST_STEPS = ("agreement", "test")
 PUBLIC_KEY = re.compile(r"ssh-ed25519 [A-Za-z0-9+/]{60,80}={0,2}")
 
 
@@ -110,9 +122,14 @@ def fingerprint(key: str) -> str:
 
 def key_line(key: str, addresses: list[str], expires: datetime, command: str) -> str:
     """One key: only from `addresses`, only until `expires`, no shell, no forwarding. The end time
-    is in the machine's own time zone, which every sshd understands."""
+    is in the machine's own time zone, which every sshd understands. Only the step `test` gets more
+    than its name: the package."""
     until = expires.astimezone().strftime("%Y%m%d%H%M%S")
-    session = f'printf %s \\"$SSH_ORIGINAL_COMMAND\\" | sudo -n {command} session'
+    asked = '\\"$SSH_ORIGINAL_COMMAND\\"'
+    session = (
+        f"case {asked} in test) echo test; exec cat;; *) printf %s {asked};; esac | "
+        f"sudo -n {command} session"
+    )
     return (
         f'restrict,from="{",".join(addresses)}",expiry-time="{until}",command="{session}" '
         f"{key} {ACCOUNT}\n"
@@ -126,16 +143,20 @@ def end_script() -> str:
 # Ends the access Chutes was given to prepare this machine. Written by chutes-setup; run by
 # `chutes-setup stop` and by {EXPIRY}.timer.
 before=$(cat /{LOGS}/history.log 2>/dev/null | wc -l)
-rm -rf /{HOME} /{SUDOERS}
+rm -rf /{HOME} /{SUDOERS} /{AGREEMENT}
+manager=user@$(id -u {ACCOUNT} 2>/dev/null).service
 systemctl stop {STEP_UNIT}.service 2>/dev/null
 rm -f /{STATE}
 loginctl terminate-user {ACCOUNT} 2>/dev/null
+# systemd's own helper for the account ends by itself; killed, it would stay in the list of failed units.
+timeout 20 systemctl stop "$manager" 2>/dev/null
 pkill -KILL -u {ACCOUNT} 2>/dev/null
 # Once more: a connection that was open until now could have started a step.
 systemctl stop {STEP_UNIT}.service 2>/dev/null
-rm -f /{STATE}
+rm -rf /{STATE} /{AGREEMENT} /{TEST_WORK}
 userdel -f {ACCOUNT} 2>/dev/null
 systemctl stop {EXPIRY}.timer 2>/dev/null
+rm -f /{STAMP}
 echo "$(date -u +%FT%TZ) access ended" >> /{LOGS}/history.log
 rm -f /{UNITS}/{EXPIRY}.service /{UNITS}/{EXPIRY}.timer \\
   /{UNITS}/timers.target.wants/{EXPIRY}.timer /{END_SCRIPT}
@@ -285,16 +306,20 @@ def record(text: str) -> None:
         handle.write(f"{now} {text}\n")
 
 
-def start(site: dict[str, Any], *, may_restart: bool) -> datetime:
+def end_time(hours: int) -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=hours)
+
+
+def start(site: dict[str, Any], *, may_restart: bool, expires: datetime) -> None:
     """Give the access. When anything fails, all of it is taken back."""
     key, addresses = key_and_addresses(site)
     end()  # an earlier end that was cut off can have left the account
+    at(AGREEMENT).unlink(missing_ok=True)  # an earlier yes never counts for a new access
     if system.output("getent", "passwd", ACCOUNT):
         raise SetupError(
             f"this machine already has an account named {ACCOUNT}, and this program didn't make it. "
             f"If you don't need it, remove it: sudo userdel {ACCOUNT}"
         )
-    expires = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=HOURS)
     command = system.own_command()
     at(LOGS).mkdir(mode=0o700, parents=True, exist_ok=True)
     # The way to end it exists before the way in.
@@ -315,12 +340,11 @@ def start(site: dict[str, Any], *, may_restart: bool) -> datetime:
         at(HOME / ".ssh").mkdir(mode=0o755, parents=True)
         line = key_line(key, addresses, expires, command)
         write(HOME / ".ssh" / "authorized_keys", line, 0o644)
+        may = "may restart the machine once" if may_restart else "may only look"
+        record(f"access started until {expires.isoformat()}, {may}")
     except BaseException:
         end()
         raise
-    may = "may restart the machine once" if may_restart else "may only look"
-    record(f"access started until {expires.isoformat()}, {may}")
-    return expires
 
 
 def end() -> str | None:
@@ -342,6 +366,8 @@ def allowed(step: str, state: dict[str, Any] | None, now: datetime) -> None:
         raise SetupError("the owner's permission has ended")
     if step not in STEPS:
         raise SetupError(f"unknown step; the steps are: {', '.join(STEPS)}")
+    if step in TEST_STEPS and not at(AGREEMENT).exists():
+        raise SetupError("the owner didn't agree to a test")
     if STEPS[step][1] and state.get("restarted"):
         raise SetupError(
             "the machine was restarted once, as agreed. Another restart needs a new yes: the owner "
@@ -351,14 +377,43 @@ def allowed(step: str, state: dict[str, Any] | None, now: datetime) -> None:
         raise SetupError(f"the owner didn't agree to '{step}'")
 
 
-def session() -> int:
-    """All the key can do: one step, named on standard input. 0 when the step says it is done."""
-    asked = sys.stdin.read(200).strip()
+@contextlib.contextmanager
+def alone() -> Iterator[None]:
+    """One connection at a time, from its first word until its step has ended. A second one is refused."""
+    at(LOCK).parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(at(LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        allowed(asked, read_state(), datetime.now(timezone.utc))
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SetupError("another step still runs") from None
+        # The step of a connection that was lost runs on without it.
+        if system.unit_active(f"{STEP_UNIT}.service"):
+            raise SetupError("another step still runs")
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def session(receive: Callable[[BinaryIO], None]) -> int:
+    """All the key can do: one step, named on standard input. 0 when the step says it is done.
+    `receive` takes the package that follows the word `test`."""
+    stream = sys.stdin.buffer
+    asked = stream.readline(200).decode("ascii", "replace").strip()
+    try:
+        with alone():
+            return one_step(asked, stream, receive)
     except SetupError as error:
         record(f"refused {asked[:40]!r}: {error}")
         raise
+
+
+def one_step(asked: str, stream: BinaryIO, receive: Callable[[BinaryIO], None]) -> int:
+    allowed(asked, read_state(), datetime.now(timezone.utc))
+    if asked == "test":
+        receive(stream)
+    elif stream.read(1):
+        raise SetupError("a step is one word")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     log = at(LOGS / f"{stamp}-{asked}.log")
     # Its own unit: a lost connection doesn't stop a step half-way, `chutes-setup stop` does, and
@@ -398,13 +453,15 @@ def follow(log: Path) -> str:
 # ---------------------------------------------------------------- the steps
 
 
-def step(name: str) -> None:
-    """Run one step of `session` (in its own unit, its output in the log)."""
+def step(name: str, more: dict[str, Callable[[], None]]) -> None:
+    """Run one step of `session` (in its own unit, its output in the log). `more`: the test's steps."""
     allowed(name, read_state(), datetime.now(timezone.utc))
     if name == "kernel-options":
         kernel_options()
         return
-    if name == "survey":
+    if name in more:
+        more[name]()
+    elif name == "survey":
         print(json.dumps(survey.collect(), indent=1))
     elif name == "check":
         check(folders=False)

@@ -23,6 +23,20 @@ KERNEL_OPTIONS = ("intel_iommu=on", "kvm_intel.tdx=1", "nohibernate")
 # Where the step kernel-options puts them, for Ubuntu's start menu.
 START_OPTIONS = Path("etc/default/grub.d/90-chutes.cfg")
 SYSTEM_MOUNTS = {"/", "/boot", "/boot/efi", "[SWAP]"}
+# Without these folders Ubuntu doesn't work, or its users can't log in. /home: also one user's folder.
+SYSTEM_FOLDERS = {
+    "/etc",
+    "/opt",
+    "/root",
+    "/tmp",
+    "/usr",
+    "/usr/local",
+    "/var",
+    "/var/lib",
+    "/var/log",
+}
+# File systems and volumes that can lie on several disks: their UUID is the same on each.
+SPANNING = {"btrfs", "linux_raid_member", "zfs_member", "bcache"}
 MIN_DATA_DISK_BYTES = 100 * 1024**3
 SECURE_BOOT = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 # Processors with 57-bit virtual addresses have 52-bit physical ones.
@@ -90,7 +104,7 @@ def size_text(value: int) -> str:
 
 def lsblk() -> list[dict[str, Any]]:
     """The disks with what is on them as "children": lsblk nests them only with the NAME column."""
-    columns = "NAME,KNAME,TYPE,SIZE,MODEL,SERIAL,TRAN,ROTA,RM,RO,FSTYPE,MOUNTPOINTS"
+    columns = "NAME,KNAME,PATH,TYPE,SIZE,MODEL,SERIAL,TRAN,ROTA,RM,RO,FSTYPE,UUID,MOUNTPOINTS"
     text = system.output("lsblk", "--json", "--bytes", "-o", columns)
     return [
         node
@@ -109,9 +123,54 @@ def below(node: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
+def under_ubuntu(nodes: list[dict[str, Any]], over: tuple[str, ...] = ()) -> list[str]:
+    """The file system of Ubuntu's own folder / and what it is on, for example ["ext4", "lvm"]."""
+    for node in nodes:
+        kinds = (*over, str(node.get("type")))
+        if "/" in (node.get("mountpoints") or []):
+            layers = [kind for kind in kinds if kind not in {"disk", "part"}]
+            return [node.get("fstype") or "unknown", *reversed(layers)]
+        if found := under_ubuntu(node.get("children") or [], kinds):
+            return found
+    return []
+
+
+def ubuntus(mounts: set[str]) -> bool:
+    """Something of Ubuntu itself is mounted from here."""
+    return bool(mounts & (SYSTEM_MOUNTS | SYSTEM_FOLDERS)) or any(
+        re.fullmatch(r"/home(/[^/]+)?", mount) for mount in mounts
+    )
+
+
+def spans(nodes: list[dict[str, Any]], groups: dict[str, str]) -> set[str]:
+    """What on these can reach onto other disks: LVM and RAID, and the group or set each part belongs to, also when nothing
+    of it is in use."""
+    found = {str(node["kname"]) for node in nodes if node.get("type") not in {"disk", "part"}}
+    for node in nodes:
+        kind = node.get("fstype")
+        if kind in SPANNING and node.get("uuid"):
+            found.add(f"{kind} {node['uuid']}")
+        elif kind == "LVM2_member":
+            # A part without a group, or a group that can't be read, is left alone.
+            found.add(f"LVM group {groups.get(str(node.get('path')), '')}")
+    return found
+
+
+def volume_groups() -> dict[str, str]:
+    """Part of LVM -> its group."""
+    text = system.output(
+        "pvs", "--readonly", "--noheadings", "--separator=|", "-o", "pv_name,vg_name"
+    )
+    rows = [line.strip().split("|") for line in (text or "").splitlines() if line.count("|") == 1]
+    return {part: group for part, group in rows if group}
+
+
 def disks() -> list[Disk]:
     found = []
-    for node in lsblk():
+    nodes = lsblk()
+    groups = volume_groups()
+    serials = [(node.get("serial") or "").strip() for node in nodes]
+    for node in nodes:
         parts = below(node)
         mounts = {m for each in [node, *parts] for m in each.get("mountpoints") or [] if m}
         disk = Disk(
@@ -119,14 +178,18 @@ def disks() -> list[Disk]:
             size=int(node["size"]),
             model=(node.get("model") or "").strip() or "disk",
             serial=(node.get("serial") or "").strip(),
-            volumes={part["kname"] for part in parts if part.get("type") != "part"},
+            volumes=spans([node, *parts], groups),
             mounts=mounts,
             empty=not parts and not node.get("fstype") and not mounts,
             spinning=node.get("rota") in (True, "1"),
         )
         # lsblk has true/false, and "0"/"1" in older versions.
-        if disk.mounts & SYSTEM_MOUNTS:
+        if ubuntus(disk.mounts):
             disk.kept = "Ubuntu is here"
+        elif "LVM group " in disk.volumes:
+            disk.kept = "LVM without a group that can be read"
+        elif disk.serial and serials.count(disk.serial) > 1:
+            disk.kept = "seen twice, over two connections"
         elif node.get("rm") in (True, "1") or node.get("tran") == "usb":
             disk.kept = "removable"
         elif node.get("ro") in (True, "1"):
@@ -134,6 +197,10 @@ def disks() -> list[Disk]:
         elif disk.size < MIN_DATA_DISK_BYTES:
             disk.kept = "too small"
         found.append(disk)
+    # nvme2n1 before nvme10n1.
+    found.sort(
+        key=lambda disk: [int(n) if n.isdigit() else n for n in re.split(r"(\d+)", disk.name)]
+    )
     ubuntu = [disk for disk in found if disk.kept == "Ubuntu is here"]
     volumes = set().union(*(disk.volumes for disk in ubuntu))
     for disk in found:
@@ -177,10 +244,18 @@ def tdx_state(log: str) -> str:
     return "set" if (system.ROOT / START_OPTIONS).exists() else "options"
 
 
+def amd_state() -> str:
+    """amd-ready when KVM can start SEV-SNP machines, else amd-off: the BIOS, Ubuntu or the processor
+    doesn't give it, and this program can't tell which."""
+    switch = system.SYS / "module" / "kvm_amd" / "parameters" / "sev_snp"
+    return "amd-ready" if system.read(switch) in {"Y", "1"} else "amd-off"
+
+
 def split_processors() -> bool:
-    """SNC (Sub-NUMA Clustering) shows each processor as two or more; Chutes needs it whole."""
-    nodes = list((system.SYS / "devices" / "system" / "node").glob("node[0-9]*"))
-    return len(nodes) > max(sockets(), 1)
+    """SNC (Sub-NUMA Clustering; NPS on AMD) shows each processor as two or more; Chutes needs it
+    whole. A node without processors is only memory."""
+    nodes = (system.SYS / "devices" / "system" / "node").glob("node[0-9]*/cpulist")
+    return sum(bool(system.read(node)) for node in nodes) > max(sockets(), 1)
 
 
 def sockets() -> int:
@@ -229,8 +304,14 @@ class Machine:
     bios: list[str]
     bmc: bool
     running: list[str]
+    # What Ubuntu itself is on: see under_ubuntu.
+    root: list[str]
     # Why Chutes can't use this machine at all.
     refusal: str | None = None
+
+    @property
+    def amd(self) -> bool:
+        return self.tdx.startswith("amd-")
 
     def gpu_text(self) -> str:
         if not self.gpu_ids:
@@ -238,11 +319,21 @@ class Machine:
         names = [GPU_NAMES.get(gpu, f"NVIDIA GPU with id {gpu}") for gpu in self.gpu_ids]
         return ", ".join(f"{names.count(name)} x {name}" for name in dict.fromkeys(names))
 
+    def known(self) -> bool:
+        """Every GPU is of a type that Chutes prepares."""
+        return set(self.gpu_ids) <= set(GPU_NAMES)
+
+    def beside_ubuntu(self) -> bool:
+        """Chutes' system can start beside this Ubuntu."""
+        return self.root in (["ext4"], ["ext4", "lvm"])
+
     def result(self) -> str:
         """refused, owner (something only the owner can change), kernel-options, unclear (Chutes has
-        to find out why TDX is off), or ready."""
+        to find out why TDX is off), amd (Chutes looks at it first, whatever is on), or ready."""
         if self.refusal:
             return "refused"
+        if self.amd:
+            return "amd"
         if self.bios or self.tdx in {"bios", "ubuntu", "set", "none"}:
             return "owner"
         return {"options": "kernel-options", "still-off": "unclear"}.get(self.tdx, "ready")
@@ -254,6 +345,11 @@ class Machine:
             found.append(
                 f"Install Ubuntu 26.04. This one ({self.ubuntu}, kernel {self.kernel}) can't use "
                 "Intel TDX."
+            )
+        if self.tdx == "amd-off":
+            found.append(
+                "AMD SEV-SNP isn't on, or this Ubuntu can't show it. It needs Ubuntu 26.04, and in "
+                "the BIOS SMEE, SEV-SNP, SNP Memory Coverage and the IOMMU."
             )
         found += [f"In the BIOS: {change}." for change in self.bios]
         if self.tdx == "options":
@@ -286,8 +382,12 @@ def bios_changes(tdx: str, log: str) -> list[str]:
     ):
         found.append("turn on VT-d")
     if split_processors():
-        found.append("turn off SNC (Sub-NUMA Clustering)")
-    if short_addresses(log):
+        found.append(
+            "set NPS (NUMA nodes per socket) to 1"
+            if tdx.startswith("amd-")
+            else "turn off SNC (Sub-NUMA Clustering)"
+        )
+    if not tdx.startswith("amd-") and short_addresses(log):
         found.append('turn off "Limit CPU PA to 46 bits"')
     if secure_boot():
         found.append("turn off Secure Boot")
@@ -340,11 +440,8 @@ def refusal(vendor: str) -> str | None:
             "No NVIDIA GPU is visible. `lspci -d 10de:` must list every GPU: check the cards and "
             "the PCIe settings in the BIOS."
         )
-    if vendor != "GenuineIntel":
-        return (
-            "The processor isn't from Intel, and this version prepares only Intel machines. Tell "
-            "Chutes what you have."
-        )
+    if vendor not in {"GenuineIntel", "AuthenticAMD"}:
+        return "The processor is from neither Intel nor AMD. Chutes can't use this machine."
     return None
 
 
@@ -352,6 +449,8 @@ def look() -> Machine:
     log = system.kernel_log()
     vendor = cpu_field("vendor_id")
     tdx = tdx_state(log) if vendor == "GenuineIntel" else "none"
+    if vendor == "AuthenticAMD":
+        tdx = amd_state()
     memory = re.search(r"^MemTotal:\s+(\d+) kB", system.read(system.PROC / "meminfo"), re.MULTILINE)
     name = re.sub(r"\((?:R|TM)\)|\s+CPU\b", "", cpu_field("model name"), flags=re.IGNORECASE)
     return Machine(
@@ -366,9 +465,10 @@ def look() -> Machine:
         kernel=os.uname().release,
         disks=disks(),
         tdx=tdx,
-        bios=bios_changes(tdx, log) if vendor == "GenuineIntel" else [],
+        bios=bios_changes(tdx, log) if tdx != "none" else [],
         bmc=has_bmc(),
         running=running(),
+        root=under_ubuntu(lsblk()),
         refusal=refusal(vendor),
     )
 
@@ -383,13 +483,15 @@ def describe(machine: Machine, folders: bool = True) -> list[str]:
         "bios": "off",
         "ubuntu": "can't be seen from this Ubuntu",
         "none": "not on this processor",
+        "amd-ready": "ready",
+        "amd-off": "off, or can't be seen from this Ubuntu",
     }
     lines = [
         f"GPUs        {machine.gpu_text()}",
         f"Processors  {machine.processors} x {machine.processor}, {machine.threads} threads",
         f"Memory      {machine.memory_gib} GiB",
         f"System      {machine.ubuntu}, kernel {machine.kernel}",
-        f"Intel TDX   {states[machine.tdx]}",
+        f"{'SEV-SNP' if machine.amd else 'Intel TDX':<11} {states[machine.tdx]}",
         "Console     "
         + ("the server has a management controller (BMC)" if machine.bmc else "no BMC found"),
         f"Running     {', '.join(machine.running) or 'nothing else found'}",

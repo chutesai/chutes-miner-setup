@@ -26,6 +26,7 @@ KERNEL_OPTION = re.compile(
     r"modprobe\.blacklist|nvidia[\w.-]*|vfio[\w.-]*)(?:=|$)"
 )
 TDX_LOG = re.compile(r"(?i)virt/tdx|x86/tme|mktme|sgx: EPC")
+SNP_LOG = re.compile(r"SEV-SNP: |SEV supported: |SEV-ES supported: |kvm_amd: SEV|ccp .*SEV")
 DIMM = re.compile(r"^\s+(?:Size|Locator|Configured Memory Speed|Part Number):")
 BMC = re.compile(r"^(?:Manufacturer Name|Product Name|Firmware Revision)\s*:")
 DMI_FIELDS = (
@@ -219,17 +220,19 @@ def gpu_firmware() -> dict[str, Any]:
             address = short_address(match.group(1))
         elif match := re.match(r"\s+(?:GPU|Board) Part Number\s*:\s*(\S.*)$", line):
             part_numbers.setdefault(address, match.group(1).strip())
-    query = "pci.bus_id,name,memory.total,vbios_version,driver_version"
+    query = "pci.bus_id,name,memory.total,vbios_version,ecc.mode.current,ecc.mode.pending,driver_version"
     driver, found = "unavailable", []
     text = tool("nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits")
     for line in text.splitlines():
-        bus, name, size, vbios, driver = (value.strip() for value in line.split(","))
+        bus, name, size, vbios, ecc, ecc_next, driver = (v.strip() for v in line.split(","))
         found.append(
             {
                 "address": short_address(bus),
                 "name": name,
                 "memory_mib": int(size),
                 "vbios": vbios,
+                "ecc": ecc,
+                "ecc_after_restart": ecc_next,
                 "part_number": part_numbers.get(short_address(bus), "unavailable"),
             }
         )
@@ -346,13 +349,36 @@ def free_space() -> dict[str, int]:
 
 
 def uplink() -> tuple[dict[str, Any], dict[str, Any]]:
-    """The default route's interface and its addresses, as `ip` gives them."""
-    routes = json.loads(tool("ip", "-j", "-4", "route", "show", "default"))
+    """The way out to the internet and its interface with addresses, as `ip` gives them. The kernel is asked for the way to one
+    address (nothing is sent there): a tunnel can take everything over without being the default route."""
+    routes = json.loads(tool("ip", "-j", "-4", "route", "get", "8.8.8.8"))
     if not routes:
         raise Unavailable
     return routes[0], json.loads(
         tool("ip", "-j", "-d", "address", "show", "dev", routes[0]["dev"])
     )[0]
+
+
+def tunnel(link: dict[str, Any]) -> dict[str, Any] | None:
+    """The WireGuard tunnel that is this machine's way out: its far ends, and the card and gateway below it. Never a key."""
+    name = link["ifname"]
+    if (link.get("linkinfo") or {}).get("info_kind") != "wireguard":
+        return None
+    mark = tool("wg", "show", name, "fwmark").strip()
+    far, cards = [], {}
+    for line in tool("wg", "show", name, "endpoints").splitlines():
+        address = line.split()[-1].rpartition(":")[0]
+        if not re.fullmatch(r"[0-9.]+", address):
+            raise Unavailable  # no far end yet, or over IPv6
+        marked = () if mark == "off" else ("mark", mark)
+        way = json.loads(tool("ip", "-j", "-4", "route", "get", address, *marked))[0]
+        far.append({"address": address, "dev": way["dev"], "gateway": way.get("gateway")})
+        cards[way["dev"]] = json.loads(
+            tool("ip", "-j", "-d", "address", "show", "dev", way["dev"])
+        )[0]
+    if not far or name in cards:
+        raise Unavailable
+    return {"name": name, "far": far, "cards": list(cards.values())}
 
 
 def uplink_card() -> dict[str, str]:
@@ -412,6 +438,11 @@ FACTS: dict[str, Callable[[], Any]] = {
         if flag in cpu("flags").split()
     ],
     "T4": tdx_registers,
+    "A1": lambda: {
+        "sev_snp": file(system.SYS / "module" / "kvm_amd" / "parameters" / "sev_snp") in {"Y", "1"},
+        "flags": [f for f in ("sme", "sev", "sev_es", "sev_snp") if f in cpu("flags").split()],
+    },
+    "A2": lambda: lines(system.kernel_log(), SNP_LOG),
     "T5": lambda: {unit: system.unit_active(unit) for unit in ("qgsd", "pccs")},
     "G1": gpu_ids,
     "G2": lambda: [

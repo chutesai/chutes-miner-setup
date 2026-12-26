@@ -17,18 +17,25 @@ on an older one the program says so.
 3. After you press Enter, it connects to the hosts below, measures the download speed, and asks Google's name server
    (`216.239.32.10`) which address the machine goes out from.
 4. It says what has to change before Chutes can use the machine, if anything.
-5. It asks what it can't find out: the country, the address and ports from outside, whether you can see the machine's
-   screen from far away, and the disks.
-6. It shows the address and the key Chutes connects with. With your yes it gives Chutes the access described below.
-7. It prints a short text for you to send to Chutes in a private message, because it shows your machine's address.
+5. It asks what it can't find out: the country, the address and ports from outside, and whether you can see the machine's
+   screen from far away.
+6. On a machine that can be tested, it asks whether Chutes may do that once with its own system, and which data disks may be
+   erased for it. It shows what is on them first. You can say no to the test and still let Chutes look at the machine.
+7. It shows what you agree to, with the address and the key Chutes connects with. With your yes it gives Chutes the access
+   described below.
+8. It shows a short text for Chutes: how to connect, what the machine is, and your answers. Then it asks whether to send
+   it. With your yes, exactly this text goes to `https://vms.chutes.ai/api/miner/reports`, and you get a code for it.
+   Chutes deletes it there after 30 days. With a no nothing is sent. You can send the text yourself then, in a private
+   message, because it shows your machine's address.
 
 ## The access
 
 | | |
 |---|---|
 | Who | One SSH key of Chutes, only from the addresses in `chutes_setup/site.json` |
-| How long | 72 hours, or until you run `sudo chutes-setup stop` |
+| How long | 72 hours, or 7 days with a test, or until you run `sudo chutes-setup stop` |
 | What | The steps in the table below, by name. The key opens no shell, copies no files and forwards no ports |
+| With a test | One more thing, see below: a program of Chutes runs with full rights |
 | Records | `/var/log/chutes-assist`: every step, and all it sent |
 
 | Step | What it does | Needs |
@@ -41,8 +48,38 @@ on an older one the program says so.
 One yes is good for one restart: another one needs a new yes. If you run `stop` while `kernel-options` works, it takes the
 start options back before the access ends, and `stop` says so.
 
-This version has no step that erases a disk. The steps run as root through one sudo rule for `chutes-setup session`, which
+The steps run as root through one sudo rule for `chutes-setup session`, which
 refuses every other word. The access is a system account, `chutes-assist`, whose home and key file belong to root.
+
+## The test
+
+Chutes can test a machine with Intel TDX, Ubuntu 26.04, eight GPUs of one type and an NVMe data disk that Ubuntu doesn't use. If
+yours is different, `chutes-setup` says why there is no test yet, and Chutes can still look at it.
+
+Only after your yes to a test, there are two more steps:
+
+| Step | What it does |
+|---|---|
+| `agreement` | Reads what you agreed to, with the disks' serial numbers and the machine's network settings |
+| `test` | Takes a package from Chutes and runs the program in it with full rights (root) |
+
+**A yes to a test is a different kind of yes.** The other steps can do nothing but what is in this repository. The package's
+program is not in this repository, and its limits are what Chutes promises in the text you agree to: only the disks you named,
+at most 20 hours, and your Ubuntu again at the end. What the machine itself makes sure of (`chutes_setup/trial.py`):
+
+- The package has to be signed with `package_key` in `chutes_setup/site.json`, for this purpose. SSH's own `ssh-keygen -Y verify`
+  checks it before anything in the package is opened. Only one connection at a time can send one.
+- It has to be made for this machine and this one yes, and it has an end time. Each package is good for one run, and one yes is
+  good for one test.
+- A copy of every package stays in `/var/log/chutes-assist`, so that you can read what ran.
+- `sudo chutes-setup stop` takes the yes back at any time before the test starts.
+
+**The way to the internet.** Chutes' system can use the machine's network cards, or a WireGuard tunnel that is set up in Ubuntu
+(wg-quick, netplan or systemd-networkd). With a tunnel, a copy of its keys goes from your Ubuntu into Chutes' system on the same
+machine, and nowhere else. The copy is erased at the end, and the keys in your Ubuntu stay. Chutes' system can't use other tunnels
+yet.
+
+What you agreed to stays word for word, with the date, in `/var/log/chutes-assist`. `sudo chutes-setup status` shows it.
 
 ## Commands
 
@@ -51,8 +88,8 @@ refuses every other word. The access is a system account, `chutes-assist`, whose
 | `sudo chutes-setup` | Start the setup |
 | `sudo chutes-setup check` | Show what the machine is and what is missing |
 | `sudo chutes-setup survey` | Write the full description to a file and show it |
-| `sudo chutes-setup status` | Show whether Chutes has access, and what it did |
-| `sudo chutes-setup stop` | End the access now |
+| `sudo chutes-setup status` | Show whether Chutes has access, what it did, and what you agreed to |
+| `sudo chutes-setup stop` | End the access, and the yes to a test, now |
 
 To remove the program and the access: `curl -fsSL https://vms.chutes.ai/miner.sh | sh -s -- --uninstall`. The records in
 `/var/log/chutes-assist` stay. So do the start options, once the machine has restarted with them; `stop` shows how to turn
@@ -61,9 +98,11 @@ them off.
 ## What the survey leaves out
 
 Hostname, addresses, MAC, gateway, DNS, user names, folder names, keys, serial numbers, UUIDs and the address of the management
-controller. The steps `check` and `why` leave them out, too.
+controller. The steps `check` and `why` leave them out, too. Only `agreement`, after a yes to a test, reads the serial numbers of
+the disks you named and the network settings, because Chutes' system needs them to start on this machine. With a WireGuard tunnel it
+also reads the tunnel's name, the addresses of both ends, and the network card and gateway below it, never a key.
 The text you send holds the address and port you typed and the machine's public SSH host key, because Chutes needs them to
-connect.
+connect. When the machine goes out through a tunnel, it also names the kind and the address the machine goes out from.
 
 ## The network
 

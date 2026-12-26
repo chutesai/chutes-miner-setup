@@ -1,16 +1,20 @@
 """The questions, the access and its limits, and the text the owner sends."""
 
+import contextlib
 import http.client
+import http.server
 import io
 import json
 import os
+import re
 import signal
+import socket
 import subprocess
 import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from chutes_setup import access, machine, main, network, report
+from chutes_setup import access, machine, main, network, report, send
 from chutes_setup.system import SetupError
 from conftest import HOST_KEY, KEY, PRIVATE
 
@@ -24,16 +28,21 @@ RESTART = "restart the machine once?"
 
 @pytest.fixture
 def ask(box, site, monkeypatch, capsys):
-    """Run the setup with typed answers; returns (what was on the screen, the questions)."""
+    """Run the setup with typed answers; returns (what was on the screen, the questions). Without a test:
+    that is in test_trial.py."""
     monkeypatch.setattr(network, "test", lambda settings: NETWORK)
     monkeypatch.setattr(network, "outside_address", lambda: "8.8.8.8")
 
-    def run(*answers: str) -> tuple[str, list[str]]:
+    def run(*answers: str, name: str = "", send: str = "no") -> tuple[str, list[str]]:
         typed, asked = list(answers), []
 
         def answer(question: str) -> str:
+            if question.startswith("Under which name"):
+                return name
+            if question.startswith("Send this text"):
+                return send
             asked.append(question)
-            return typed.pop(0)
+            return typed.pop(0) or ("none" if "Which disks" in question else "")
 
         monkeypatch.setattr("builtins.input", answer)
         main.setup()
@@ -68,13 +77,13 @@ def test_a_ready_machine_is_not_asked_for_a_restart(box, ask):
     assert "  The same two are on https://vms.chutes.ai/docs/miner-setup/\n" in screen
     assert "passwords" not in screen
     assert "you can close the port for SSH on your router again" in screen
-    assert "in a private message" in screen
+    assert "Nothing was sent.\nPlease send this text to Chutes yourself, in a private" in screen
     for line in (
         "connect: 8.8.8.8 port 2222",
         f"host key: {HOST_KEY}",
         "country: Hong Kong",
         "ports: 31000 to 31999, TCP and UDP, forwarded yes, not checked",
-        "disks for Chutes later: nvme0n1 nvme1n1",
+        "test: no",
         "result: ready",
     ):
         assert line in screen
@@ -103,6 +112,8 @@ def test_a_public_machine_is_not_asked_about_forwarding(box, ask):
     box.addresses = [{"family": "inet", "local": "8.8.4.4", "prefixlen": 24}]
     screen, asked = ask("", "", "", "", "", "", "yes")
     assert not any("router" in question for question in asked) and "router" not in screen
+    # "These ports" are named here, too.
+    assert "Please let the ports 31000 to 31999, TCP and UDP, in from outside." in screen
     assert "connect: 8.8.4.4 port 22" in screen and "own public address, not checked" in screen
 
 
@@ -134,6 +145,161 @@ def test_a_second_run_can_start_again(box, ask):
     screen, _ = ask("yes", "", "", "", "", "", "", "", "")
     assert "Chutes has no access. Nothing was changed." in screen
     assert not (box.root / access.STATE).exists()
+
+
+# ---------------------------------------------------------------- sending the text
+
+
+class Website(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.seen.append((self.path, dict(self.headers), body))
+        code, headers, answer = self.server.answer
+        self.send_response(code)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(answer)
+
+    def log_message(self, *_words):
+        pass
+
+
+@pytest.fixture
+def website(site):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Website)
+    server.seen, server.answer = [], (201, {}, b'{"reference": "K7QF-2M9D"}')
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    site["report_url"] = f"http://127.0.0.1:{server.server_port}/api/miner/reports"
+    yield server
+    server.shutdown()
+
+
+def shown_text(screen: str) -> str:
+    return screen[screen.index(report.FIRST) : screen.index(report.LAST) + len(report.LAST)]
+
+
+def test_on_a_yes_exactly_the_shown_text_is_sent(box, ask, website):
+    answers = ("", "", "", "", "", "", "", "yes")
+    screen, _ = ask(*answers, name="@miner_7", send="")  # Enter is the yes offered
+    assert "Sent. Your code is K7QF-2M9D." in screen and "private message" not in screen
+    before = screen[: screen.index("Sent.")]
+    assert "to Chutes now, to 127.0.0.1. It shows your machine's address. Chutes deletes" in before
+    assert "\nafter 30 days.\n" in before
+    [(path, headers, body)] = website.seen
+    assert path == "/api/miner/reports" and json.loads(body) == {"report": shown_text(screen)}
+    assert "\nanswer to: miner_7\n" in shown_text(screen)
+    assert headers["Content-Type"] == "application/json"
+    assert not {"Cookie", "Origin", "Authorization"} & set(headers)
+
+
+@pytest.mark.parametrize(
+    ("device", "says"),
+    [("3182", "Yes. Chutes prepares this type"), ("233b", "doesn't know this type of GPU")],
+)
+def test_a_type_of_gpu_that_chutes_does_not_know(box, ask, device, says):
+    for path in (box.sys / "bus/pci/devices").glob("*/device"):
+        path.write_text(f"0x{device}\n")
+    answers = [""] * (8 if device == "3182" else 7)  # no question about a test
+    screen, _ = ask(*answers)
+    sentences = {"Yes. Chutes prepares this type", "doesn't know this type of GPU"}
+    assert {each for each in sentences if each in screen} == {says}
+
+
+def test_ubuntu_on_a_mirror(box, ask):
+    screen, _ = ask("", "", "", "", "", "", "", "")
+    assert "One more thing" not in screen and "\nubuntu is on: ext4 on lvm\n" in screen
+    disks = box.disks()
+    disks[0]["children"][1]["children"][0]["type"] = "raid1"
+    box.tools["lsblk"] = json.dumps({"blockdevices": disks})
+    screen, _ = ask("", "", "", "", "", "", "", "")
+    assert "One more thing: Ubuntu is on ext4 on raid1. So a test needs two data disks" in screen
+    assert (
+        "Please don't change this Ubuntu." in screen and "\nubuntu is on: ext4 on raid1\n" in screen
+    )
+
+
+def test_on_a_no_nothing_is_sent(box, ask, website):
+    screen, _ = ask("", "", "", "", "", "", "", "", send="no")
+    assert website.seen == [] and "Nothing was sent." in screen
+    assert "answer to" not in screen and "shows your machine's address" not in screen
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        ((404, {}, b'{"detail": "x"}'), "answer 404"),
+        ((400, {}, b""), "answer 400"),
+        ((429, {"Retry-After": "60"}, b""), "the website is busy"),
+        ((302, {"Location": "/elsewhere"}, b""), "answer 302"),
+        ((201, {}, b"<html>"), "doesn't know"),
+        ((201, {}, b'{"reference": "\\u001b[2J"}'), "doesn't know"),
+        ((201, {}, b"[]"), "doesn't know"),
+        ((201, {}, b'{"reference": 7}'), "doesn't know"),
+    ],
+)
+def test_when_it_cannot_be_sent_the_owner_does_it(box, ask, website, answer, why):
+    website.answer = answer
+    screen, _ = ask("", "", "", "", "", "", "", "", send="yes")
+    assert "It couldn't be sent: " in screen and why in screen and "\x1b" not in screen
+    assert "Please send this text to Chutes yourself, in a private message." in screen
+    assert len(website.seen) == 1  # one try, and no redirect is followed
+
+
+BROKEN = [
+    b"hello, no HTTP here\x1b[2J\r\n\r\n",
+    b"HTTP/1.1 abc \x1b[2J\r\n\r\n",
+    b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n{",
+    b"HTTP/1.1 201 Created\r\nX: " + b"a" * 70000 + b"\r\n\r\n",
+    b"HTTP/1.1 201 Created\r\n" + b"X: a\r\n" * 200 + b"\r\n",
+    b"",
+]
+
+
+@pytest.mark.parametrize("answer", BROKEN, ids=["words", "line", "chunk", "long", "many", "none"])
+def test_an_answer_that_is_no_proper_http(box, ask, site, answer):
+    def serve():
+        with contextlib.suppress(OSError):
+            connection, _ = server.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(answer)
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        threading.Thread(target=serve, daemon=True).start()
+        site["report_url"] = f"http://127.0.0.1:{server.getsockname()[1]}/x"
+        screen, _ = ask("", "", "", "", "", "", "", "", send="yes")
+    assert "It couldn't be sent: no answer from the website." in screen and "\x1b" not in screen
+    assert "Please send this text to Chutes yourself, in a private message." in screen
+
+
+def test_no_website_at_all(site):
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{free.getsockname()[1]}/x"
+    with pytest.raises(send.NotSent, match="no answer"):
+        send.send(url, "text")
+
+
+@pytest.mark.parametrize(
+    ("typed", "kept"),
+    [
+        ("miner_7", "miner_7"),
+        ("@miner.7", "miner.7"),
+        ("Miner 7#1234", "Miner 7#1234"),
+        ("https://x.y/z", None),
+        ("<@123>", None),
+        ("a" * 41, None),
+        ("a\nresult: ready", None),
+        ("", None),
+    ],
+)
+def test_a_name_is_a_name(typed, kept):
+    assert report.name(typed) == kept
+
+
+def test_the_public_address_for_the_text_is_ours_and_encrypted():
+    assert main.site()["report_url"] == "https://vms.chutes.ai/api/miner/reports"
 
 
 def test_status_reads_the_record_of_an_older_program(box, capsys):
@@ -208,7 +374,8 @@ def test_outside_host(typed, kept):
 
 
 def test_the_access_is_one_key_for_one_command(box, site):
-    until = access.start(site, may_restart=False)
+    until = access.end_time(72)
+    access.start(site, may_restart=False, expires=until)
     line = (box.root / access.HOME / ".ssh/authorized_keys").read_text()
     assert line.startswith('restrict,from="8.8.4.4/32",expiry-time="') and line.count("\n") == 1
     assert 'sudo -n /opt/chutes-setup/x/bin/chutes-setup session" ' in line
@@ -233,7 +400,7 @@ def test_a_failed_start_is_taken_back(box, site, monkeypatch):
 
     monkeypatch.setattr("chutes_setup.system.run", run)
     with pytest.raises(SetupError, match="visudo failed"):
-        access.start(site, may_restart=False)
+        access.start(site, may_restart=False, expires=MOMENT)
     assert box.changes[-1] == (str(box.root / access.END_SCRIPT),)
     assert not (box.root / access.STATE).exists()
 
@@ -248,7 +415,7 @@ def test_the_key_in_the_repository_can_be_used():
 def test_somebody_elses_account_is_not_touched(box, site):
     box.tools["getent"] = "chutes-assist:x:1001:1001::/home/x:/bin/sh\n"
     with pytest.raises(SetupError, match="already has an account named chutes-assist"):
-        access.start(site, may_restart=False)
+        access.start(site, may_restart=False, expires=MOMENT)
     assert box.changes == [] and files(box) == []
 
 
@@ -264,7 +431,7 @@ def test_an_end_that_was_cut_off_is_finished_first(box, site):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("chutes_setup.system.run", run)
-        access.start(site, may_restart=False)
+        access.start(site, may_restart=False, expires=MOMENT)
     assert box.changes[0] == (str(box.root / access.END_SCRIPT),)
     assert access.read_state()["may_restart"] is False
 
@@ -323,11 +490,35 @@ def test_the_key_can_only_ask_for_the_agreed_steps(step, state, refused):
 
 def test_a_refused_step_is_written_down(box, monkeypatch):
     box.put(box.root / access.LOGS / "history.log")
-    monkeypatch.setattr("sys.stdin.read", lambda size: "shell\nx", raising=False)
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(b"shell \x1b[2J\xff\nx")))
     with pytest.raises(SetupError):
-        access.session()
+        access.session(lambda stream: None)
     [line] = access.history()
-    assert "refused 'shell\\nx'" in line
+    assert r"refused 'shell \x1b[2J" in line
+
+
+def test_the_end_leaves_nothing_of_systemds_behind(tmp_path):
+    """Run with stand-ins: the account's helper ends before anything of the account is killed."""
+    root, calls = tmp_path / "root", tmp_path / "calls"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("systemctl", "loginctl", "pkill", "userdel"):
+        (tools / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {calls}\n')
+        (tools / name).chmod(0o755)
+    (tools / "id").write_text('#!/bin/sh\n[ "$1" = -u ] && echo 994\n')
+    (tools / "id").chmod(0o755)
+    for path in (access.STAMP, access.LOGS / "history.log", access.STATE):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("")
+    script = re.sub(r" /(?=(?:etc|var|usr)/)", f" {root}/", access.end_script())
+    subprocess.run(
+        ["sh", "-c", script], env={"PATH": f"{tools}:/usr/bin:/bin"}, capture_output=True
+    )
+    assert not (root / access.STAMP).exists() and not (root / access.STATE).exists()
+    said = calls.read_text().splitlines()
+    assert said.index("systemctl stop user@994.service") < said.index(
+        "pkill -KILL -u chutes-assist"
+    )
 
 
 def test_the_end_script_is_plain_shell(tmp_path):
@@ -336,12 +527,15 @@ def test_the_end_script_is_plain_shell(tmp_path):
     subprocess.run(["sh", "-n", str(script)], check=True)
     # The key goes first, so nothing new can start. A running step ends before its permission does.
     lines = script.read_text().splitlines()
-    assert lines[4] == "rm -rf /var/lib/chutes-assist /etc/sudoers.d/chutes-assist"
-    assert lines[5].startswith("systemctl stop chutes-assist-step.service")
-    assert lines[6] == "rm -f /etc/chutes-assist.json"
+    gone = "/var/lib/chutes-assist /etc/sudoers.d/chutes-assist /etc/chutes-test.json"
+    assert lines[4] == f"rm -rf {gone}"
+    assert lines[6].startswith("systemctl stop chutes-assist-step.service")
+    assert lines[7] == "rm -f /etc/chutes-assist.json"
     # And once more after the second stop, in case a step wrote its state in between.
     last_stop = max(n for n, line in enumerate(lines) if "stop chutes-assist-step" in line)
-    assert last_stop > 6 and lines[last_stop + 1] == "rm -f /etc/chutes-assist.json"
+    assert last_stop > 6 and lines[last_stop + 1] == (
+        "rm -rf /etc/chutes-assist.json /etc/chutes-test.json /var/lib/chutes-test"
+    )
 
 
 @pytest.mark.parametrize(
@@ -383,7 +577,7 @@ def started(box, monkeypatch):
 
 
 def test_kernel_options_then_one_restart(started, capsys):
-    access.step("kernel-options")
+    access.step("kernel-options", {})
     assert (
         "intel_iommu=on kvm_intel.tdx=1 nohibernate"
         in (started.root / access.START_OPTIONS).read_text()
@@ -393,12 +587,12 @@ def test_kernel_options_then_one_restart(started, capsys):
 
 
 def test_one_yes_is_good_for_one_restart(started, capsys):
-    access.step("kernel-options")
+    access.step("kernel-options", {})
     # The machine came back from another disk: nothing of the options is there.
     (started.root / access.START_OPTIONS).unlink()
     assert machine.look().result() == "kernel-options"
     with pytest.raises(SetupError, match="Another restart needs a new yes"):
-        access.step("kernel-options")
+        access.step("kernel-options", {})
     assert started.changes.count(("systemctl", "reboot")) == 1
     capsys.readouterr()
     main.status()
@@ -408,7 +602,7 @@ def test_one_yes_is_good_for_one_restart(started, capsys):
 def test_no_restart_when_the_menu_does_not_take_them(started, monkeypatch):
     monkeypatch.setattr("chutes_setup.system.run", lambda *argv: started.changes.append(argv))
     with pytest.raises(SetupError, match="didn't take"):
-        access.step("kernel-options")
+        access.step("kernel-options", {})
     assert started.changes == [("update-grub",), ("update-grub",)]
     assert not (started.root / access.START_OPTIONS).exists()
     # Nothing was restarted, so the yes still counts.
@@ -433,7 +627,7 @@ def test_stop_in_the_middle_takes_the_options_back(started, monkeypatch, capsys,
     before = signal.getsignal(signal.SIGTERM)
     try:
         with pytest.raises(SetupError, match="ended before the restart"):
-            access.step("kernel-options")
+            access.step("kernel-options", {})
     finally:
         signal.signal(signal.SIGTERM, before)
     # update-grub ran to its end, and once more without the options.
@@ -452,7 +646,7 @@ def test_a_step_without_its_state_restarts_nothing(started, monkeypatch):
 
     monkeypatch.setattr("chutes_setup.system.run", run)
     with pytest.raises(SetupError, match="ended before the restart"):
-        access.step("kernel-options")
+        access.step("kernel-options", {})
     assert ("systemctl", "reboot") not in started.changes
     assert access.read_state() is None and not (started.root / access.START_OPTIONS).exists()
 
@@ -469,7 +663,7 @@ def test_a_menu_that_keeps_them_is_named(started, monkeypatch):
 
     monkeypatch.setattr("chutes_setup.system.run", run)
     with pytest.raises(SetupError, match="didn't take"):
-        access.step("kernel-options")
+        access.step("kernel-options", {})
     assert "still has them. Run: sudo update-grub" in access.history()[0]
 
 
@@ -488,7 +682,7 @@ def test_a_menu_that_keeps_them_is_named(started, monkeypatch):
 def test_kernel_options_are_refused(started, change, text):
     change(started)
     with pytest.raises(SetupError, match=text):
-        access.step("kernel-options")
+        access.step("kernel-options", {})
     assert started.changes == []
 
 

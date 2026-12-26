@@ -7,5 +7,7 @@
   "access_addresses": [
     "34.59.51.78/32"
   ],
-  "access_page": "https://vms.chutes.ai/docs/miner-setup/"
+  "package_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIkI2QZocZMmTJzfWvgyRWcbyNc5FViULoLRQis9bGFP",
+  "access_page": "https://vms.chutes.ai/docs/miner-setup/",
+  "report_url": "https://vms.chutes.ai/api/miner/reports"
 }

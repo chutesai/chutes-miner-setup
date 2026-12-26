@@ -39,6 +39,7 @@ PRIVATE = (
 SSHD = "port 22\npasswordauthentication no\n"
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "B" * 43
 HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "C" * 43
+PACKAGE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "D" * 43  # it signs packages
 LSBLK = [
     {
         "name": "sda", "kname": "sda", "type": "disk", "size": 960197124096, "model": "SAMSUNG MZ7L3960",
@@ -89,7 +90,13 @@ class Box:
             "lspci": "-+-[0000:15]-+-00.0  Intel Corporation\n",
             "dmidecode": "\tSize: 64 GB\n\tLocator: A1\n\tSerial Number: MADEUPDIMM1\n",
             "ip": self.ip,
+            "wg": self.wg,
+            "findmnt": "/dev/sda1\n",
         }
+        # What is under the EFI partition, down to the disk.
+        self.under = "sda1 part\nsda disk\n"
+        # The kind of the way out: None is a plain card.
+        self.way: str | None = None
         self.addresses = [{"family": "inet", "local": "10.0.0.7", "prefixlen": 24}]
         self.changes: list[tuple[str, ...]] = []
         self.put(self.root / "etc/os-release", 'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="26.04"\n')
@@ -118,6 +125,14 @@ class Box:
         self.put(self.sys / "firmware/acpi/tables/DMAR")
         self.put(self.sys / "class/dmi/id/bios_version", "2.3\n")
         (self.sys / "firmware/efi").mkdir(parents=True)
+        names = self.root / "dev/disk/by-id"
+        names.mkdir(parents=True)
+        for disk in LSBLK[1:]:
+            name = f"nvme-{disk['model'].replace(' ', '_')}_{disk['serial']}"
+            (names / name).symlink_to(f"../../{disk['name']}")
+            (names / f"{name}-part1").symlink_to(f"../../{disk['name']}p1")
+            # LVM's own name for the same disk: it goes away with what is on the disk.
+            (names / f"lvm-pv-uuid-{disk['name']}").symlink_to(f"../../{disk['name']}")
 
     @staticmethod
     def put(path: Path, text: str = "") -> None:
@@ -132,20 +147,32 @@ class Box:
         return copy.deepcopy(LSBLK)
 
     def ip(self, argv: tuple[str, ...]) -> str:
+        out = self.way is not None and "8.8.8.8" in argv
         if "route" in argv:
-            return json.dumps([{"dev": "ens1", "gateway": "10.0.0.1"}])
+            return json.dumps([{"dev": "tun7"} if out else {"dev": "ens1", "gateway": "10.0.0.1"}])
+        if "tun7" in argv:
+            inside = [{"family": "inet", "local": "10.0.0.7", "prefixlen": 24, "scope": "global"}]
+            kind = {"info_kind": self.way}
+            return json.dumps([{"ifname": "tun7", "addr_info": inside, "linkinfo": kind}])
         return json.dumps(
             [{"ifname": "ens1", "address": "52:54:00:12:34:56", "addr_info": self.addresses}]
         )
 
+    def wg(self, argv: tuple[str, ...]) -> str | None:
+        """`wg show NAME WORD`. Whoever asks for more than these two gets the keys, and the test fails."""
+        answers = {"fwmark": "0xca6c\n", "endpoints": "PEERKEY=\t198.51.100.7:51820\n"}
+        return answers.get(argv[-1], "PRIVATEKEY=") if self.way == "wireguard" else None
+
     def output(self, *argv: str) -> str | None:
+        if argv[0] == "lsblk" and "--inverse" in argv:
+            return self.under
         answer = self.tools.get(argv[0])
         return answer(argv) if callable(answer) else answer
 
     def run(self, *argv: str) -> str:
         self.changes.append(argv)
         if argv[0].endswith("chutes-assist-end"):
-            for path in (access.STATE, access.END_SCRIPT, access.SUDOERS):
+            for path in (access.STATE, access.END_SCRIPT, access.SUDOERS, access.AGREEMENT):
                 (self.root / path).unlink(missing_ok=True)
             return "2026-12-28T12:00:00Z access ended\n"
         if argv[0] == "update-grub":
@@ -171,7 +198,12 @@ def box(tmp_path, monkeypatch):
 @pytest.fixture
 def site(monkeypatch):
     """The settings as they are once Chutes has a key and an address."""
-    settings = {**main.site(), "access_key": KEY, "access_addresses": ["8.8.4.4/32"]}
+    settings = {
+        **main.site(),
+        "access_key": KEY,
+        "access_addresses": ["8.8.4.4/32"],
+        "package_key": PACKAGE_KEY,
+    }
     monkeypatch.setattr(main, "site", lambda: settings)
     return settings
 

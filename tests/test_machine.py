@@ -4,8 +4,8 @@ import itertools
 import json
 
 import pytest
-from chutes_setup import access, kernel, machine, survey, system
-from conftest import LOG, PRIVATE, cpuinfo
+from chutes_setup import access, kernel, machine, report, survey, system
+from conftest import HOST_KEY, LOG, PRIVATE, cpuinfo
 
 
 def test_a_ready_machine_hears_no_word_about_the_bios(box):
@@ -104,7 +104,7 @@ def test_disks(box):
         {"name": "nvme0n1p1", "kname": "nvme0n1p1", "type": "part", "fstype": "ext4", "mountpoints": ["/data"]}
     ]  # fmt: skip
     box.tools["lsblk"] = json.dumps({"blockdevices": disks})
-    system_disk, used, empty = machine.disks()
+    used, empty, system_disk = machine.disks()
     assert system_disk.says() == "Ubuntu is here"
     assert used.says() == "in use at /data" and used.kept is None
     assert machine.proposed([system_disk, used, empty]) == [empty]
@@ -117,7 +117,7 @@ def test_disks(box):
     }
     disks[1]["children"][0]["children"][0]["mountpoints"] = [None]
     box.tools["lsblk"] = json.dumps({"blockdevices": disks})
-    assert machine.disks()[1].kept == "shares a volume with Ubuntu"
+    assert machine.disks()[0].kept == "shares a volume with Ubuntu"
 
 
 def test_no_disk_is_free_when_ubuntus_own_is_not_found(box):
@@ -125,11 +125,144 @@ def test_no_disk_is_free_when_ubuntus_own_is_not_found(box):
     assert all(disk.kept for disk in machine.disks()) and machine.proposed(machine.disks()) == []
 
 
+def test_disks_are_in_order_and_named_whole_in_the_text(box):
+    system_disk, data = box.disks()[0], box.disks()[1]
+    names = ["nvme10n1", "nvme2n1", "nvme1n1"]
+    model = "Dell DC NVMe ISE 7450 RI U.2 3.84TB"
+    more = [{**data, "name": n, "kname": n, "model": model, "serial": n} for n in names]
+    box.tools["lsblk"] = json.dumps({"blockdevices": [more[0], system_disk, *more[1:]]})
+    found = machine.look()
+    assert [disk.name for disk in found.disks] == ["nvme1n1", "nvme2n1", "nvme10n1", "sda"]
+    text = report.report(
+        found, host=None, port=None, host_key=None, until=None, may_restart=False,
+        answers={}, network=None,
+    )  # fmt: skip
+    assert f"nvme1n1 3.84 TB {model} (empty)" in text
+
+
+def many_disks(box, count: int) -> list[str]:
+    """A machine with this many data disks, and Ubuntu on sda, the last in the order of names."""
+    system_disk, data, _ = box.disks()
+    names = [f"nvme{number}n1" for number in range(count)]
+    more = [{**data, "name": n, "kname": n, "model": "X" * 40, "serial": f"S-{n}"} for n in names]
+    box.tools["lsblk"] = json.dumps({"blockdevices": [*more, system_disk]})
+    return names
+
+
+def text_with(offered: str, country: str = "Hong Kong") -> str:
+    return report.report(
+        machine.look(), host="8.8.8.8", port=22, host_key=HOST_KEY, until="x", may_restart=False,
+        answers={"country": country, "disks for Chutes later": offered}, network=None,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("count", [0, 1, 10, 11, 12, 24, 30])
+def test_no_disk_is_left_out_without_a_word(box, count):
+    names = many_disks(box, count)
+    text = text_with(" ".join(names) or "none")
+    assert not any(line.endswith(" ") for line in text.split("\n"))
+    line = next(line for line in text.split("\n") if line.startswith("disks: "))
+    assert "sda 960 GB" in line and line.count("(empty)") == min(count, 11)
+    assert line.endswith(f"; and {count - 11} more") == (count > 11)
+    assert f"\ndisks for Chutes later: {' '.join(names) or 'none'}\n" in text
+
+
+@pytest.mark.parametrize(
+    ("folder", "kept"),
+    [
+        *(
+            (folder, "Ubuntu is here")
+            for folder in ("/var", "/usr", "/opt", "/root", "/var/lib", "/home", "/home/alice")
+        ),
+        *(
+            (folder, None)
+            for folder in ("/data", "/srv", "/home/alice" + "/models", "/var/lib/docker", "/mnt/x")
+        ),
+    ],
+)
+def test_a_part_of_ubuntu_on_another_disk(box, folder, kept):
+    disks = box.disks()
+    disks[1]["children"] = [
+        {
+            "name": "nvme0n1p1",
+            "kname": "nvme0n1p1",
+            "type": "part",
+            "fstype": "ext4",
+            "mountpoints": [folder],
+        }
+    ]
+    box.tools["lsblk"] = json.dumps({"blockdevices": disks})
+    found = {disk.name: disk.kept for disk in machine.disks()}
+    assert found["nvme0n1"] == kept and found["nvme1n1"] is None
+
+
+def with_lvm(box, groups: str | None, count: int = 1) -> dict[str, str | None]:
+    disks = box.disks()
+    disks[0]["children"][1]["path"] = "/dev/sda2"
+    for number, disk in enumerate(disks[1 : 1 + count]):
+        disk |= {"fstype": "LVM2_member", "path": f"/dev/nvme{number}n1"}
+    box.tools |= {"lsblk": json.dumps({"blockdevices": disks}), "pvs": groups}
+    return {disk.name: disk.kept for disk in machine.disks()}
+
+
+def test_an_unused_part_of_an_lvm_group(box):
+    ubuntus = "  /dev/sda2|ubuntu-vg\n"
+    assert (
+        with_lvm(box, ubuntus + "  /dev/nvme0n1|ubuntu-vg\n")["nvme0n1"]
+        == "shares a volume with Ubuntu"
+    )
+    assert with_lvm(box, ubuntus + "  /dev/nvme0n1|data\n")["nvme0n1"] is None
+    for unread in (ubuntus, ubuntus + "  /dev/nvme0n1|\n", None):
+        assert with_lvm(box, unread)["nvme0n1"] == "LVM without a group that can be read"
+    with_lvm(box, ubuntus + "  /dev/nvme0n1|data\n  /dev/nvme1n1|data\n", count=2)
+    one, two = (disk.volumes for disk in machine.disks()[:2])
+    assert one == two == {"LVM group data"}
+
+
+@pytest.mark.parametrize("kind", ["btrfs", "linux_raid_member", "zfs_member"])
+def test_a_file_system_over_several_disks(box, kind):
+    disks = box.disks()
+    for disk in disks[1:]:
+        disk |= {"fstype": kind, "uuid": "1234"}
+    box.tools["lsblk"] = json.dumps({"blockdevices": disks})
+    assert [disk.volumes for disk in machine.disks()[:2]] == [{f"{kind} 1234"}] * 2
+
+
+def test_a_disk_that_is_seen_twice(box):
+    disks = box.disks()
+    disks[1]["serial"] = f"{disks[0]['serial']}   "  # as some controllers give it
+    box.tools["lsblk"] = json.dumps({"blockdevices": disks})
+    found = {disk.name: disk.kept for disk in machine.disks()}
+    assert found == {
+        "nvme0n1": "seen twice, over two connections",
+        "nvme1n1": None,
+        "sda": "Ubuntu is here",
+    }
+
+
+def test_a_text_without_an_answer_and_without_disks(box):
+    box.tools["lsblk"] = json.dumps({"blockdevices": []})
+    text = text_with("none", country="?")
+    assert "\ncountry: not given\n" in text and "\ndisks: none found\n" in text
+
+
+def test_the_survey_reads_the_error_correction(box):
+    box.tools["nvidia-smi"] = lambda argv: (
+        "00000000:18:00.0, NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887, 98.02.6D.00.02, "
+        "Enabled, Disabled, 595.58.03\n"
+        if "--query-gpu=pci.bus_id" in argv[1]
+        else "GPU 00000000:18:00.0\n    Board Part Number : 900-1\n"
+    )
+    [gpu] = survey.collect()["G7"]["gpus"]
+    assert (gpu["ecc"], gpu["ecc_after_restart"]) == ("Enabled", "Disabled")
+    assert (gpu["vbios"], gpu["memory_mib"]) == ("98.02.6D.00.02", 97887)
+
+
 def test_a_mounted_disk_is_not_empty(box):
     disks = box.disks()
     disks[1]["mountpoints"] = ["/data"]
     box.tools["lsblk"] = json.dumps({"blockdevices": disks})
-    _system_disk, used, empty = machine.disks()
+    used, empty, _system_disk = machine.disks()
     assert not used.empty and machine.proposed([used, empty]) == [empty]
 
 
@@ -145,7 +278,7 @@ def test_lsblk_nests_only_with_the_name_column(box):
     ("change", "text"),
     [
         (lambda b: b.tools.update({"systemd-detect-virt": "kvm\n"}), "virtual machine"),
-        (lambda b: b.put(b.proc / "cpuinfo", cpuinfo("AuthenticAMD")), "isn't from Intel"),
+        (lambda b: b.put(b.proc / "cpuinfo", cpuinfo("Other")), "neither Intel nor AMD"),
         (lambda b: (b.sys / "bus/pci/devices").rename(b.sys / "gone"), "No NVIDIA GPU"),
     ],
 )
@@ -153,6 +286,116 @@ def test_machines_chutes_cannot_use(box, change, text):
     change(box)
     found = machine.look()
     assert found.result() == "refused" and text in found.refusal
+
+
+def ubuntu_on(box, *kinds: str, fstype: str = "ext4") -> None:
+    """Ubuntu's own folder on these layers, the lowest first."""
+    disks = box.disks()
+    node = {"name": "r", "kname": "r", "type": "part", "fstype": fstype, "mountpoints": ["/"]}
+    for number, kind in enumerate(reversed(kinds)):
+        node |= {"kname": f"r{number}", "type": kind}
+        node = {
+            "name": "p",
+            "kname": "p",
+            "type": "part",
+            "mountpoints": [None],
+            "children": [node],
+        }
+    disks[0]["children"][1] = node
+    box.tools["lsblk"] = json.dumps({"blockdevices": disks})
+
+
+@pytest.mark.parametrize(
+    ("kinds", "fstype", "text", "fits"),
+    [
+        ((), "ext4", "ext4", True),
+        (("lvm",), "ext4", "ext4 on lvm", True),
+        (("raid1",), "ext4", "ext4 on raid1", False),
+        (("raid1", "lvm"), "ext4", "ext4 on lvm on raid1", False),
+        (("crypt", "lvm"), "ext4", "ext4 on lvm on crypt", False),
+        ((), "xfs", "xfs", False),
+    ],
+)
+def test_what_ubuntu_is_on(box, kinds, fstype, text, fits):
+    ubuntu_on(box, *kinds, fstype=fstype)
+    found = machine.look()
+    assert (" on ".join(found.root), found.beside_ubuntu()) == (text, fits)
+    assert found.result() == "ready"  # it is about TDX, and the text says both
+
+
+def test_a_root_that_lsblk_does_not_show(box):
+    disks = box.disks()
+    disks[0]["children"][1]["children"][0]["mountpoints"] = [None]
+    box.tools["lsblk"] = json.dumps({"blockdevices": disks})
+    assert (machine.look().root, machine.look().beside_ubuntu()) == ([], False)
+
+
+def board(box, device: str) -> None:
+    for path in (box.sys / "bus/pci/devices").glob("*/device"):
+        path.write_text(f"0x{device}\n")
+
+
+@pytest.mark.parametrize(
+    ("device", "name"),
+    [
+        ("2335", "8 x NVIDIA H200"),
+        ("2901", "8 x NVIDIA B200"),
+        ("3182", "8 x NVIDIA B300"),
+        ("2bb5", "8 x NVIDIA RTX PRO 6000 Server Edition"),
+        ("9999", "8 x NVIDIA GPU with id 9999"),
+    ],
+)
+def test_the_four_types_on_intel(box, device, name):
+    board(box, device)
+    found = machine.look()
+    assert found.gpu_text() == name and found.result() == "ready"
+    survey_facts = survey.collect()
+    assert {gpu["device"] for gpu in survey_facts["G1"]} == {device} and survey_facts["S1"] == []
+
+
+def test_a_node_with_memory_only_is_no_split_processor(box):
+    box.put(box.sys / "devices/system/node/node2/cpulist", "\n")
+    assert machine.look().result() == "ready"
+
+
+def amd(box, snp: str | None) -> None:
+    text = cpuinfo("AuthenticAMD", width=40).replace(
+        "INTEL(R) XEON(R) GOLD 6530", "AMD EPYC 9575F 64-Core Processor"
+    )
+    box.put(box.proc / "cpuinfo", text.replace("fpu vmx", "fpu svm sev_snp"))
+    (box.sys / "module/kvm_intel/parameters/tdx").unlink()
+    if snp is not None:
+        box.put(box.sys / "module/kvm_amd/parameters/sev_snp", snp)
+
+
+@pytest.mark.parametrize(("snp", "state"), [("Y", "ready"), ("N", "off"), (None, "off")])
+def test_an_amd_machine_is_described_and_left_to_a_person(box, snp, state):
+    board(box, "3182")
+    amd(box, snp)
+    found = machine.look()
+    assert (found.refusal, found.result(), found.tdx) == (None, "amd", f"amd-{state}")
+    screen = "\n".join(machine.describe(found))
+    assert "8 x NVIDIA B300" in screen and "AMD EPYC 9575F 64-Core" in screen
+    assert f"SEV-SNP     {state}" in screen
+    # Not a word about Intel's settings, here or in the text.
+    text = report.report(
+        found, host=None, port=None, host_key=None, until=None, may_restart=False,
+        answers={}, network=None,
+    )  # fmt: skip
+    assert "Intel" not in screen + text and "tdx" not in text.lower()
+    assert "result: amd" in text and f"amd sev-snp: {state}" in text
+    changes = found.changes()
+    assert changes == [] if state == "ready" else ["can't show it" in c for c in changes] == [True]
+    facts = survey.collect()
+    if snp is not None:
+        assert facts["A1"] == {"sev_snp": snp == "Y", "flags": ["sev_snp"]}
+    assert "T1" in facts["unavailable"]
+
+
+def test_amd_nodes_per_socket(box):
+    amd(box, "Y")
+    box.put(box.sys / "devices/system/node/node2/cpulist", "1")
+    assert machine.look().changes() == ["In the BIOS: set NPS (NUMA nodes per socket) to 1."]
 
 
 def test_a_bmc_is_found_without_its_driver(box):
@@ -309,7 +552,7 @@ def test_the_step_check_sends_no_folder_names(box, capsys):
     box.tools["lsblk"] = json.dumps({"blockdevices": disks})
     state = {"expires_at": "2999-01-01T00:00:00+00:00", "may_restart": False}
     box.put(box.root / access.STATE, json.dumps(state))
-    access.step("check")
+    access.step("check", {})
     sent = capsys.readouterr().out
     assert "alice" not in sent and "(has data)" in sent
     assert [value for value in PRIVATE if value in sent] == []

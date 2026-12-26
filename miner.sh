@@ -15,8 +15,8 @@
 set -eu
 umask 022
 
-VERSION=0.1.0
-SHA256=5ac775f4499f8816c3060a6b56d5c96ca421cfdc02f357e0e71b10bc556e6ba1
+VERSION=0.2.0
+SHA256=d667035dc695ef59e49c78e71e7adb3a7b5c71b4d0c0c71f50c0a7d5fb646506
 RELEASES=https://github.com/chutesai/chutes-miner-setup/releases/download
 DIR=/opt/chutes-setup
 LINK=/usr/local/bin/chutes-setup
@@ -161,7 +161,10 @@ uninstall_program() {
   fi
   if [ -h "$LINK" ] && is_ours; then $as_root rm -f "$LINK"; fi
   $as_root rm -rf "$DIR"
-  say "chutes-setup is removed. What Chutes did is still in /var/log/chutes-assist."
+  say "chutes-setup is removed."
+  if [ -d /var/log/chutes-assist ]; then
+    say "What Chutes did is still in /var/log/chutes-assist. To remove that too: sudo rm -r /var/log/chutes-assist"
+  fi
 }
 
 main() {
